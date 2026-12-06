@@ -1,0 +1,306 @@
+---
+title: "CFP"
+author: "Evan Heffelfinger"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r Setup}
+library(tidyverse)
+library(readxl)
+library(scales)
+library(ggrepel)
+
+teams <- read_excel("/Users/evanheffelfinger/Downloads/CFP.xlsx") %>%
+  filter(!is.na(Seed)) %>%
+  mutate(
+    Seed = as.integer(Seed),
+    AdjEM = AdjOff - AdjDef
+  ) %>%
+  arrange(Seed)
+#Lookup vectors
+em_vec <- setNames(teams$AdjEM, teams$Team)
+team_by_seed <- setNames(teams$Team, teams$Seed)
+```
+
+
+```{r Probabilistic Model}
+sigma <- 6.488
+home_field_advantage <- 0.780
+
+win_prob <- function(t1, t2, home_advantage = 0){
+  plogis(
+    (em_vec[[t1]] - em_vec[[t2]] + home_advantage) / sigma
+  )
+}
+#Simulate one game
+sim_game <- function(t1, t2, home_advantage = 0){
+  p1 <- win_prob(t1, t2, home_advantage)
+  if(runif(1) < p1) t1 else t2
+}
+```
+
+```{r Monte Carlo}
+set.seed(12)
+n_sims <- 100000
+all_teams <- teams$Team
+n_teams <- length(all_teams)
+adv_mat <- matrix(
+  0L,
+  nrow = n_teams,
+  ncol = 5,
+  dimnames = list(
+    all_teams,
+    c("first_round_win",
+      "quarterfinal",
+      "semifinal",
+      "championship",
+      "champion")
+  )
+)
+```
+
+```{r Main Simulation Loop}
+for (i in seq_len(n_sims)){
+  #First Round (Higher seeds host)
+  fr1 <- sim_game(
+    team_by_seed["5"],
+    team_by_seed["12"],
+    home_field_advantage
+  )
+  fr2 <- sim_game(
+    team_by_seed["8"],
+    team_by_seed["9"],
+    home_field_advantage
+  )
+  fr3 <- sim_game(
+    team_by_seed["6"],
+    team_by_seed["11"],
+    home_field_advantage
+  )
+  fr4 <- sim_game(
+    team_by_seed["7"],
+    team_by_seed["10"],
+    home_field_advantage
+  )
+  fr_winners <- c(fr1, fr2, fr3, fr4)
+  adv_mat[fr_winners, "first_round_win"] <-
+    adv_mat[fr_winners, "first_round_win"] + 1L
+  
+  #Quarterfinals
+  qf1 <- sim_game(team_by_seed["4"], fr1)
+  qf2 <- sim_game(team_by_seed["1"], fr2)
+  qf3 <- sim_game(team_by_seed["3"], fr3)
+  qf4 <- sim_game(team_by_seed["2"], fr4)
+  qf_winners <- c(qf1, qf2, qf3, qf4)
+  qf_teams <- c(
+    team_by_seed["1"],
+    team_by_seed["2"],
+    team_by_seed["3"],
+    team_by_seed["4"],
+    fr_winners
+  )
+  adv_mat[qf_teams, "quarterfinal"] <-
+    adv_mat[qf_teams, "quarterfinal"] + 1L
+  
+  #Semifinals
+  sf1 <- sim_game(qf1, qf2)
+  sf2 <- sim_game(qf3, qf4)
+  sf_winners <- c(sf1, sf2)
+  adv_mat[qf_winners, "semifinal"] <-
+    adv_mat[qf_winners, "semifinal"] + 1L
+  
+  #Championship
+  adv_mat[sf_winners, "championship"] <-
+    adv_mat[sf_winners, "championship"] + 1L
+  champion <- sim_game(sf1, sf2)
+  adv_mat[champion, "champion"] <-
+    adv_mat[champion, "champion"] + 1L
+}
+```
+
+```{r Convert Points to Probabilities}
+#Seeds 1-4 get BYEs, first round wins are NA
+adv_mat[team_by_seed[1:4], "first_round_win"] <- NA_integer_
+prob_mat <- adv_mat / n_sims
+results_df <- as.data.frame(prob_mat) %>%
+  rownames_to_column("Team") %>%
+  left_join(
+    teams %>% select(Team, Seed),
+    by = "Team"
+  ) %>%
+  arrange(Seed)
+
+#Advancement probabilities
+results_display <- results_df %>%
+  mutate(
+    across(
+      c(first_round_win, quarterfinal, semifinal, championship, champion),
+      ~ percent(.x, accuracy = 0.1)
+    )
+  )
+```
+
+```{r Advancement Probabilities}
+results_display %>%
+  filter(!is.na(Seed)) %>%
+  select(
+    Seed,
+    Team,
+    `First Round Win` = first_round_win,
+    Quarterfinal = quarterfinal,
+    Semifinal = semifinal,
+    Championship = championship,
+    Champion = champion
+  ) %>%
+  print()
+```
+
+```{r Championship Contenders}
+champ_df <- results_df %>%
+  arrange(desc(champion)) %>%
+  head(12) %>%
+  mutate(
+    semifinal = percent(semifinal, accuracy = 0.1),
+    championship = percent(championship, accuracy = 0.1),
+    champion = percent(champion, accuracy = 0.1)
+  )
+champ_df %>%
+  select(
+    Seed,
+    Team,
+    Semifinal = semifinal,
+    `Championship Appearance` = championship,
+    Champion = champion
+  ) %>%
+  print()
+```
+
+```{r Predicted Champion}
+predicted_champion <- results_df %>%
+  arrange(desc(champion)) %>%
+  slice(1)
+cat(
+  "\nPredicted National Champion:",
+  predicted_champion$Team,
+  "\nChampionship Probability:",
+  percent(predicted_champion$champion, accuracy = 0.1),
+  "\n"
+)
+```
+
+```{r Advancement Heatmap, fig.width=12, fig.height=8}
+heatmap_df <- results_df %>%
+  filter(!is.na(Seed)) %>%
+  select(
+    Seed, Team,
+    quarterfinal,
+    semifinal,
+    championship,
+    champion
+  ) %>%
+  pivot_longer(
+    cols = c(
+      quarterfinal,
+      semifinal,
+      championship,
+      champion
+    ),
+    names_to = "Round",
+    values_to = "Probability"
+  ) %>%
+  mutate(
+    Round = factor(
+      Round,
+      levels = c(
+        "quarterfinal",
+        "semifinal",
+        "championship",
+        "champion"
+      ),
+      labels = c(
+        "Quarterfinal",
+        "Semifinal",
+        "Championship",
+        "Champion"
+      )
+    )
+  )
+
+ggplot(
+  heatmap_df,
+  aes(x = Round, y = Team, fill = Probability)
+) +
+  geom_tile(color = "white", linewidth = 0.5) +
+  geom_text(
+    aes(
+      label = ifelse(
+        is.na(Probability),
+        "BYE",
+        percent(Probability, accuracy = 0.1)
+      )
+    ),
+    size = 3.5
+  ) +
+  scale_y_discrete(limits = rev(teams$Team)) +
+ scale_fill_gradient(
+  low = "#DEEBF7",
+  high = "#08519C",
+  labels = label_percent(),
+  na.value = "grey85",
+  limits = c(0, 1)
+  ) +
+  labs(
+    title = "College Football Playoff Advancement Probabilities",
+    x = NULL,
+    y = NULL,
+    fill = "Probability"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 16),
+    axis.text.x = element_text(angle = 25, hjust = 1),
+    panel.grid = element_blank()
+  )
+```
+
+```{r AdjEM vs Championship Probability, fig.width=12, fig.height=8}
+scatter_df <- results_df %>%
+  left_join(
+    teams %>% select(Team, AdjEM),
+    by = "Team"
+  )
+ggplot(
+  scatter_df,
+  aes(x = AdjEM, y = champion)
+) +
+  geom_point(
+    color = "#003594",
+    size = 4,
+    alpha = 0.85
+  ) +
+  geom_text_repel(
+    aes(label = Team),
+    size = 4,
+    box.padding = 0.6,
+    point.padding = 0.4,
+    max.overlaps = Inf,
+    seed = 12
+  ) +
+  scale_y_continuous(
+    labels = label_percent(),
+    limits = c(0, 0.60),
+    breaks = seq(0, 0.60, 0.10)
+  ) +
+  labs(
+    title = "Team Strength vs. Championship Probability",
+    x = "Adjusted Efficiency Margin (AdjEM)",
+    y = "Championship Probability"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = element_text(face = "bold", size = 19),
+    plot.subtitle = element_text(size = 12),
+    panel.grid.minor = element_blank()
+  )
+```
